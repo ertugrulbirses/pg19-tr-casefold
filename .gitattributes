@@ -1,0 +1,5 @@
+* text=auto
+*.bat text eol=crlf
+*.patch text eol=lf
+*.sql text eol=lf
+*.ps1 text eol=crlf

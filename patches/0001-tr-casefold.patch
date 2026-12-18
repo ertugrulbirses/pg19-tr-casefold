@@ -1,0 +1,427 @@
+--- a/src/backend/access/hash/hashfunc.c
++++ b/src/backend/access/hash/hashfunc.c
+@@ -28,6 +28,7 @@
+ 
+ #include "common/hashfn.h"
+ #include "utils/builtins.h"
++#include "utils/tr_casefold.h"
+ #include "utils/float.h"
+ #include "utils/fmgrprotos.h"
+ #include "utils/pg_locale.h"
+@@ -284,8 +285,14 @@
+ 
+ 	if (mylocale->deterministic)
+ 	{
+-		result = hash_any((unsigned char *) VARDATA_ANY(key),
+-						  VARSIZE_ANY_EXHDR(key));
++		/* Harf duyarsiz mod: hash katlanmis bayt uzerinden - texteq ile tutarli */
++		int			flen;
++		char	   *folded;
++
++		folded = tr_fold_text(VARDATA_ANY(key),
++							   VARSIZE_ANY_EXHDR(key), &flen);
++		result = hash_any((unsigned char *) folded, flen);
++		pfree(folded);
+ 	}
+ 	else
+ 	{
+@@ -339,9 +346,15 @@
+ 
+ 	if (mylocale->deterministic)
+ 	{
+-		result = hash_any_extended((unsigned char *) VARDATA_ANY(key),
+-								   VARSIZE_ANY_EXHDR(key),
++		/* Harf duyarsiz mod: hash katlanmis bayt uzerinden - texteq ile tutarli */
++		int			flen;
++		char	   *folded;
++
++		folded = tr_fold_text(VARDATA_ANY(key),
++							   VARSIZE_ANY_EXHDR(key), &flen);
++		result = hash_any_extended((unsigned char *) folded, flen,
+ 								   PG_GETARG_INT64(1));
++		pfree(folded);
+ 	}
+ 	else
+ 	{
+--- a/src/backend/catalog/system_functions.sql
++++ b/src/backend/catalog/system_functions.sql
+@@ -366,3 +366,53 @@
+ BEGIN ATOMIC
+     SELECT * FROM ts_debug(get_current_ts_config(), $1);
+ END;
++
++
++--
++-- Harf duyarsiz mod: text = integer karsilastirmasi.
++--
++-- Semantik SAYISAL DEGIL, METINSEL:
++--   '1'  = 1  -> true
++--   '01' = 1  -> false      (sayi olsaydi true olurdu)
++--   'A'  = 1  -> false      (hata degil)
++-- Tamsayi ondalik metne cevrilip normal (harf duyarsiz) metin
++-- karsilastirmasina sokulur.  bigint ve numeric icin operator YOKTUR -
++-- canli XASDB'de de yok.  smallint, int4'e ortuk yukseltildigi icin
++-- kendiliginden calisir.
++--
++
++CREATE FUNCTION textinteq(text, int4) RETURNS bool
++  LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
++  AS $$ select $1 operator(pg_catalog.=) $2::pg_catalog.text $$;
++
++CREATE FUNCTION inttexteq(int4, text) RETURNS bool
++  LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
++  AS $$ select $1::pg_catalog.text operator(pg_catalog.=) $2 $$;
++
++CREATE FUNCTION textintne(text, int4) RETURNS bool
++  LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
++  AS $$ select $1 operator(pg_catalog.<>) $2::pg_catalog.text $$;
++
++CREATE FUNCTION inttextne(int4, text) RETURNS bool
++  LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
++  AS $$ select $1::pg_catalog.text operator(pg_catalog.<>) $2 $$;
++
++CREATE OPERATOR = (
++  LEFTARG = text, RIGHTARG = int4, FUNCTION = textinteq,
++  COMMUTATOR = OPERATOR(pg_catalog.=), RESTRICT = eqsel, JOIN = eqjoinsel
++);
++
++CREATE OPERATOR = (
++  LEFTARG = int4, RIGHTARG = text, FUNCTION = inttexteq,
++  COMMUTATOR = OPERATOR(pg_catalog.=), RESTRICT = eqsel, JOIN = eqjoinsel
++);
++
++CREATE OPERATOR <> (
++  LEFTARG = text, RIGHTARG = int4, FUNCTION = textintne,
++  COMMUTATOR = OPERATOR(pg_catalog.<>), RESTRICT = neqsel, JOIN = neqjoinsel
++);
++
++CREATE OPERATOR <> (
++  LEFTARG = int4, RIGHTARG = text, FUNCTION = inttextne,
++  COMMUTATOR = OPERATOR(pg_catalog.<>), RESTRICT = neqsel, JOIN = neqjoinsel
++);
+--- a/src/backend/utils/adt/like.c
++++ b/src/backend/utils/adt/like.c
+@@ -21,6 +21,7 @@
+ 
+ #include "catalog/pg_collation.h"
+ #include "mb/pg_wchar.h"
++#include "utils/tr_casefold.h"
+ #include "miscadmin.h"
+ #include "utils/fmgrprotos.h"
+ #include "utils/pg_locale.h"
+@@ -283,13 +284,19 @@
+ 	int			slen,
+ 				plen;
+ 
+-	s = VARDATA_ANY(str);
+-	slen = VARSIZE_ANY_EXHDR(str);
+-	p = VARDATA_ANY(pat);
+-	plen = VARSIZE_ANY_EXHDR(pat);
++	/*
++	 * Harf duyarsiz mod: LIKE harf duyarsizdir ve '=' ile ayni katlamayi kullanir
++	 * (Turkce I/i sinifi dahil).  Hem metni hem deseni katliyoruz; '%', '_'
++	 * ve kacis karakteri ASCII noktalama oldugu icin katlamadan etkilenmez.
++	 */
++	s = tr_fold_text(VARDATA_ANY(str), VARSIZE_ANY_EXHDR(str), &slen);
++	p = tr_fold_text(VARDATA_ANY(pat), VARSIZE_ANY_EXHDR(pat), &plen);
+ 
+ 	result = (GenericMatchText(s, slen, p, plen, PG_GET_COLLATION()) == LIKE_TRUE);
+ 
++	pfree(s);
++	pfree(p);
++
+ 	PG_RETURN_BOOL(result);
+ }
+ 
+@@ -304,13 +311,19 @@
+ 	int			slen,
+ 				plen;
+ 
+-	s = VARDATA_ANY(str);
+-	slen = VARSIZE_ANY_EXHDR(str);
+-	p = VARDATA_ANY(pat);
+-	plen = VARSIZE_ANY_EXHDR(pat);
++	/*
++	 * Harf duyarsiz mod: LIKE harf duyarsizdir ve '=' ile ayni katlamayi kullanir
++	 * (Turkce I/i sinifi dahil).  Hem metni hem deseni katliyoruz; '%', '_'
++	 * ve kacis karakteri ASCII noktalama oldugu icin katlamadan etkilenmez.
++	 */
++	s = tr_fold_text(VARDATA_ANY(str), VARSIZE_ANY_EXHDR(str), &slen);
++	p = tr_fold_text(VARDATA_ANY(pat), VARSIZE_ANY_EXHDR(pat), &plen);
+ 
+ 	result = (GenericMatchText(s, slen, p, plen, PG_GET_COLLATION()) != LIKE_TRUE);
+ 
++	pfree(s);
++	pfree(p);
++
+ 	PG_RETURN_BOOL(result);
+ }
+ 
+--- a/src/backend/utils/adt/like_support.c
++++ b/src/backend/utils/adt/like_support.c
+@@ -1191,6 +1191,13 @@
+ 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+ 				 errmsg("regular-expression matching not supported on type bytea")));
+ 
++	/*
++	 * Harf duyarsiz mod: butun duzenli ifadeler harf duyarsiz derlendigi
++	 * icin on-ek cikarimi da harf duyarsiz olmali; yoksa LIKE'taki
++	 * ayni sessiz eksik sonuc tuzagi regex tarafinda olusur.
++	 */
++	case_insensitive = true;
++
+ 	/* Use the regexp machinery to extract the prefix, if any */
+ 	prefix = regexp_fixed_prefix(DatumGetTextPP(patt_const->constvalue),
+ 								 case_insensitive, collation,
+@@ -1250,7 +1257,20 @@
+ 	switch (ptype)
+ 	{
+ 		case Pattern_Type_Like:
+-			result = like_fixed_prefix(patt, prefix, rest_selec);
++
++			/*
++			 * Harf duyarsiz mod: bu derlemede LIKE harf duyarsizdir.  Planlayiciya
++			 * bunu soyluyoruz; aksi halde harf iceren bir sabit on-ek
++			 * cikarip BAYT sirali aralik kosullari uretir ve
++			 * text_pattern_ops indeksi varsa sonuc SESSIZCE EKSIK gelir.
++			 *
++			 * bytea haric: bytea LIKE katlanmiyor.
++			 */
++			if (patt->consttype != BYTEAOID)
++				result = like_fixed_prefix_ci(patt, collation, prefix,
++											  rest_selec);
++			else
++				result = like_fixed_prefix(patt, prefix, rest_selec);
+ 			break;
+ 		case Pattern_Type_Like_IC:
+ 			result = like_fixed_prefix_ci(patt, collation, prefix,
+--- a/src/backend/utils/adt/regexp.c
++++ b/src/backend/utils/adt/regexp.c
+@@ -151,6 +151,18 @@
+ 	MemoryContext oldcontext;
+ 
+ 	/*
++	 * Harf duyarsiz mod: butun duzenli ifadeler harf duyarsiz derlenir.
++	 * Canli XASDB'de acik 'c' (harf duyarli) bayragi da yok
++	 * sayiliyor, o yuzden burada - onbellek aramasindan ONCE -
++	 * kosulsuz zorluyoruz.
++	 *
++	 * Dikkat: burada motorun KENDI standart katlamasi kullanilir,
++	 * bizim Turkce kuralimiz DEGIL.  Canli olcum de boyle:
++	 * 'O' ile 'o' eslesiyor ama U+0130 ile 'i' eslesmiyor.
++	 */
++	cflags |= REG_ICASE;
++
++	/*
+ 	 * Look for a match among previously compiled REs.  Since the data
+ 	 * structure is self-organizing with most-used entries at the front, our
+ 	 * search strategy can just be to scan from the front.
+--- a/src/backend/utils/adt/varlena.c
++++ b/src/backend/utils/adt/varlena.c
+@@ -26,6 +26,7 @@
+ #include "common/int.h"
+ #include "common/unicode_category.h"
+ #include "common/unicode_norm.h"
++#include "common/unicode_case.h"
+ #include "common/unicode_version.h"
+ #include "funcapi.h"
+ #include "lib/hyperloglog.h"
+@@ -37,6 +38,7 @@
+ #include "regex/regex.h"
+ #include "utils/builtins.h"
+ #include "utils/guc.h"
++#include "utils/tr_casefold.h"
+ #include "utils/lsyscache.h"
+ #include "utils/memutils.h"
+ #include "utils/pg_locale.h"
+@@ -1351,6 +1353,89 @@
+  * data, anyway; otherwise we will have trouble with indexing strings that
+  * would cause them.
+  */
++/*
++ * Turkce uyumlu harf katlama.
++ *
++ * Girdiyi katlanmis bir kopyaya cevirir (palloc'lu, cagiran pfree eder).
++ * Kural: Unicode basit kucuk harf + Turkce U+0130 ve U+0131 karakterleri
++ * U+0069 ile ayni sinifa konur.
++ *
++ * UTF8 disi kodlamalarda yalnizca ASCII harfleri katlanir.
++ */
++char *
++tr_fold_text(const char *src, int srclen, int *dstlen)
++{
++	char	   *dst;
++
++	if (srclen <= 0)
++	{
++		dst = palloc(1);
++		dst[0] = '\0';
++		*dstlen = 0;
++		return dst;
++	}
++
++	if (GetDatabaseEncoding() != PG_UTF8)
++	{
++		int			i;
++
++		dst = palloc(srclen + 1);
++		for (i = 0; i < srclen; i++)
++		{
++			unsigned char ch = (unsigned char) src[i];
++
++			dst[i] = (ch >= 'A' && ch <= 'Z') ? (char) (ch + 32) : (char) ch;
++		}
++		dst[srclen] = '\0';
++		*dstlen = srclen;
++		return dst;
++	}
++
++	/* En kotu durumda her kod noktasi 4 bayta cikabilir */
++	dst = palloc(srclen * 4 + 1);
++
++	{
++		const unsigned char *s = (const unsigned char *) src;
++		const unsigned char *send = s + srclen;
++		unsigned char *d = (unsigned char *) dst;
++
++		while (s < send)
++		{
++			int			clen = pg_utf_mblen(s);
++			pg_wchar	c;
++
++			if (clen > send - s)
++			{
++				/* Bozuk kuyruk: oldugu gibi kopyala */
++				memcpy(d, s, send - s);
++				d += send - s;
++				break;
++			}
++
++			c = utf8_to_unicode(s);
++
++			/* Turkce: U+0130 ve U+0131, U+0069 ile ayni sinifta */
++			if (c == 0x0130 || c == 0x0131)
++				c = 0x0069;
++			else
++				c = unicode_lowercase_simple(c);
++
++			/*
++			 * PG18'de unicode_to_utf8() BASLANGIC isaretcisini dondurur,
++			 * sonunu degil.  Ilerletmeyi unicode_utf8len() ile yapiyoruz.
++			 */
++			unicode_to_utf8(c, d);
++			d += unicode_utf8len(c);
++			s += clen;
++		}
++
++		*d = '\0';
++		*dstlen = (int) ((char *) d - dst);
++	}
++
++	return dst;
++}
++
+ int
+ varstr_cmp(const char *arg1, int len1, const char *arg2, int len2, Oid collid)
+ {
+@@ -1414,7 +1499,38 @@
+ 	len1 = VARSIZE_ANY_EXHDR(arg1);
+ 	len2 = VARSIZE_ANY_EXHDR(arg2);
+ 
+-	return varstr_cmp(a1p, len1, a2p, len2, collid);
++	/*
++	 * Harf duyarsiz mod: metin karsilastirmasi harf duyarsizdir.
++	 *
++	 * Katlama YALNIZCA burada - text/varchar yolunda - yapilir.
++	 * varstr_cmp() dogrudan yamalanMAZ, cunku onu name ve bpchar yollari
++	 * da kullaniyor ve canli XASDB o tipleri katlaMIYOR:
++	 *	   'A'::name = 'a'::name		 -> false
++	 *	   'A'::char(1) = 'a'::char(1)	 -> false
++	 *
++	 * Ayrim yalnizca uyumluluk degil, DOGRULUK meselesi: varstr_cmp global
++	 * katlanirsa name_ops btree operator ailesi tutarsizlasir (indeks
++	 * btnamecmp ile katlanmamis sirali, tarama anahtari name>=text ile
++	 * katlanmis degerlendirilir) ve indeks taramasi sessizce satir
++	 * kaybeder.
++	 */
++	{
++		char	   *f1;
++		char	   *f2;
++		int			flen1;
++		int			flen2;
++		int			result;
++
++		f1 = tr_fold_text(a1p, len1, &flen1);
++		f2 = tr_fold_text(a2p, len2, &flen2);
++
++		result = varstr_cmp(f1, flen1, f2, flen2, collid);
++
++		pfree(f1);
++		pfree(f2);
++
++		return result;
++	}
+ }
+ 
+ /*
+@@ -1436,7 +1552,9 @@
+ 
+ 	mylocale = pg_newlocale_from_collation(collid);
+ 
+-	if (mylocale->deterministic)
++	/* Harf duyarsiz mod: bayt kisayolu harf duyarsizligi bozar;
++	 * text_cmp yolunu kullan (katlama orada) */
++	if (false && mylocale->deterministic)
+ 	{
+ 		Datum		arg1 = PG_GETARG_DATUM(0);
+ 		Datum		arg2 = PG_GETARG_DATUM(1);
+@@ -1491,7 +1609,9 @@
+ 
+ 	mylocale = pg_newlocale_from_collation(collid);
+ 
+-	if (mylocale->deterministic)
++	/* Harf duyarsiz mod: bayt kisayolu harf duyarsizligi bozar;
++	 * text_cmp yolunu kullan (katlama orada) */
++	if (false && mylocale->deterministic)
+ 	{
+ 		Datum		arg1 = PG_GETARG_DATUM(0);
+ 		Datum		arg2 = PG_GETARG_DATUM(1);
+@@ -1652,8 +1772,15 @@
+ 
+ 	oldcontext = MemoryContextSwitchTo(ssup->ssup_cxt);
+ 
+-	/* Use generic string SortSupport */
+-	varstr_sortsupport(ssup, TEXTOID, collid);
++	/*
++	 * Harf duyarsiz mod: hizlandirilmis siralama yollari (strxfrm tabanli
++	 * kisaltilmis anahtar) katlama yapmadigi icin bttextcmp ile
++	 * celisir ve sessiz yanlis ORDER BY uretir.  Devre disi.
++	 *
++	 * bpchar ve name sortsupport'u DOKUNULMADI - o tipler
++	 * katlanmiyor, dolayisiyla tutarli.
++	 */
++	(void) collid;
+ 
+ 	MemoryContextSwitchTo(oldcontext);
+ 
+--- /dev/null
++++ b/src/include/utils/tr_casefold.h
+@@ -0,0 +1,18 @@
++/*-------------------------------------------------------------------------
++ *
++ * tr_casefold.h
++ *	  Turkce uyumlu harf katlama (case folding).
++ *
++ *	 fold(c) = (c == U+0130 || c == U+0131) ? U+0069
++ *										   : unicode_lowercase_simple(c)
++ *
++ * src/include/utils/tr_casefold.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef TR_CASEFOLD_H
++#define TR_CASEFOLD_H
++
++extern char *tr_fold_text(const char *src, int srclen, int *dstlen);
++
++#endif							/* TR_CASEFOLD_H */

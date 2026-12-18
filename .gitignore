@@ -1,0 +1,15 @@
+# makineye ozel / ic notlar
+yerel_ayarlar.ps1
+IC_NOTLAR.md
+# derleme artiklari (Kok depo klasoru oldugunda)
+indir/
+postgresql-*/
+dist/
+libs/
+tools/
+test_*/
+_zip_*/
+_komut.bat
+*.log
+*.zip
+*.pdb
